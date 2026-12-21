@@ -21,8 +21,18 @@ Following Figs. 2 and 7 of the paper:
 The sleeper is a G44: 2.5 m long and 0.2 m deep, with a trapezoidal section 285 mm wide at its base and 200 mm at its
 top, and 309 kg, of which the model holds half. It is rigid and translates vertically. The ballast is that of
 ``ballast_cyclic_3d.py``: spheres 30 to 50 mm across, whose median of 40 mm is about that of the micro-granite of the
-test (Fig. 3), with rolling resistance, or polyhedral stones with ``--grains polyhedra``. The grains are rained, not
-compacted in layers as in the laboratory.
+test (Fig. 3), with rolling resistance, or polyhedral stones with ``--grains polyhedra``.
+
+By default the grains are rained: first under the sleeper, held just above the 0.4 m of ballast, 35 mm higher for
+polyhedra, which fill to farther under it, and seated on them; then into the cribs and the shoulder, 0.12 m up the
+sides of the seated sleeper. A rained bed is looser than that of the laboratory, which was compacted in layers, and
+keeps settling under the cycles. With ``--compact`` the 0.4 m under the sleeper is built in layers instead, as in the
+laboratory: four layers over the whole box, each rained under a plate that then vibrates on it like a light plate
+compactor, with 5 kPa of its own weight and an eccentric force of 60 kPa at 100 Hz, for 100 cycles. Each layer is
+planned from the compacted surface of the one below, so that the last ends at 0.4 m. The grains are then carried into
+the box with the sleeper, which is seated on them, and the cribs and the shoulder are rained as before, without being
+compacted. A trial with spheres in a slice of the box found that the plate cuts the settlement of the sleeper per
+cycle to a quarter of that on a rained bed, and the settlement of the bedding to a fifth.
 
 Every load is that of one actuator, on one rail seat, and the protocol follows the paper:
 
@@ -67,19 +77,25 @@ the repository root::
     python examples/hanging_sleeper_g44.py load --packing 0 --cycles 100
     python examples/hanging_sleeper_g44.py plot
 
-``deposit`` rains one packing and stores it. ``load`` runs the test on a stored packing, saves a checkpoint after every
-bedding step and every cycle, and continues from it when it is run again, also to add cycles to a finished run.
-``--task k`` replaces ``--packing`` in array jobs. ``all`` runs every job on one machine, in parallel, and ``plot``
-compares the runs with the test, in ``comparison.png`` and ``per_cycle.csv``. The deposition writes to
-``output/hanging_sleeper_g44/packing_<k>/`` and the test to its ``fatigue/`` folder: the records and the per-cycle
+``deposit`` builds one packing and stores it, with a summary in ``deposit.npz``: the number of grains, the heights of
+the sleeper base and of the cribs, the unit weight of the ballast under the sleeper and, with ``--compact``, the
+record of every layer. It checkpoints the packing once the sleeper is seated and, with ``--compact``, after every
+layer, and resumes from the last checkpoint when it is run again. ``load`` runs the test on a stored packing, saves a
+checkpoint after every bedding step and every cycle, and continues from it when it is run again, also to add cycles to
+a finished run. ``--task k`` replaces ``--packing`` in array jobs. ``all`` runs every job on one machine, in parallel,
+and ``plot`` compares the runs with the test, in ``comparison.png`` and ``per_cycle.csv``. The deposition writes to
+``output/hanging_sleeper_g44/packing_<k>/`` (``_polyhedra`` and ``_compacted`` are appended to the folder of the study
+with ``--grains polyhedra`` and ``--compact``) and the test to its ``fatigue/`` folder: the records and the per-cycle
 results (``result.npz``), snapshots of the final state, and ParaView files every ``--save-every-n-steps`` time steps,
 by default 8000, about 0.1 s or four per cycle.
 
 A packing holds about 9000 grains, a third more than in ``ballast_cyclic_3d.py``, which seat the sleeper 0.40 m above
 the floor and fill the cribs to 0.52 m. On a laptop, with two threads, depositing one took 72 min, a time step takes
 21 ms, so a cycle at 2.5 Hz takes about 12 min, and the bedding, as long as five cycles, about an hour: 100 cycles take
-some 21 h. Time the first cycles on your own machine before planning a study. ``--frequency 5`` halves the cost, at the
-price of the rate of the test.
+some 21 h. A compacted packing of spheres took 158 min on the same laptop, 123 min of it for the four layers, and held
+9537 grains, with the sleeper seated at 0.403 m, the cribs filled to 0.523 m and 15.4 kN/m^3 under the sleeper. Time
+the first cycles on your own machine before planning a study. ``--frequency 5`` halves the cost, at the price of the
+rate of the test.
 """
 
 import argparse
@@ -103,14 +119,17 @@ from DEMcookies import (BoundaryCondition, DEMSimulation, Frame, Geometry3D, Loa
                         RainSettings, TimeHistory, Wall)
 from DEMcookies.backend import DEVICES
 from DEMcookies.loads import LoadFunction
+from DEMcookies.particle_generation import AnyParticle
 from DEMcookies.plotting import render_frame
+from DEMcookies.polytopes import rotation_matrices
 from DEMcookies.vtk_export import VTKWriter
 
-# directory of the results for each shape of the grains
+# directory of the results for each shape of the grains, with COMPACTED_SUFFIX appended if the bed is compacted
 OUTPUT_DIRS = {
     "spheres": os.path.join("output", "hanging_sleeper_g44"),
     "polyhedra": os.path.join("output", "hanging_sleeper_g44_polyhedra")
 }
+COMPACTED_SUFFIX = "_compacted"
 
 # box: distance between the wooden boards along the track (x), and half its length along the sleeper (z) [m]
 BOX_WIDTH = 0.65
@@ -122,17 +141,67 @@ SLEEPER_BASE_WIDTH = 0.285
 SLEEPER_TOP_WIDTH = 0.2
 # half of the 309 kg of a G44 [kg]
 SLEEPER_MASS = 154.5
-# height of the sleeper base before it is seated on the ballast; seating lowers it by about a centimetre, onto the
+# height of the sleeper base while the ballast under it is rained; seating lowers it by about a centimetre, onto the
 # 0.4 m of ballast of the test [m]
 BALLAST_DEPTH = 0.41
-# band in which the crib and shoulder ballast is rained, which fills them to about 0.52 m, the top of the box of the
-# test, as it does in ballast_cyclic_3d.py [m]
+# how much higher the sleeper is held while polyhedra are rained under it: a rained grain must clear the sleeper and
+# the grains below with the sphere that holds it, which reaches beyond a flat-lying stone, so that polyhedra fill to
+# about 44 mm under the sleeper rather than 10 mm [m]
+POLYHEDRA_LIFT = 0.035
+# height of the seated sleeper base, the 0.4 m of ballast of the test, and how far it may miss it: a lower base means
+# that the first pass stopped short, and a higher one that the ballast is deeper than in the test [m]
+SEATED_BASE = 0.40
+SEATED_TOLERANCE = 0.02
+# band in which the crib and shoulder ballast is rained when the sleeper is seated at SEATED_BASE, which fills them to
+# about 0.52 m, the top of the box of the test, as it does in ballast_cyclic_3d.py; it moves with the seated sleeper,
+# so that the cribs always reach 0.12 m up its sides [m]
 CRIB_BAND = (0.47, 0.50)
 
-# waves of each rain pass; the layer under the sleeper is a third deeper than in ballast_cyclic_3d.py and needs about
-# 40 waves to fill, and polyhedra, which a wave places two thirds as many of, half as many again
+# most waves of each rain pass, a safety cap only, since a pass stops by itself once nothing more fits; the layer
+# under the sleeper is a third deeper than in ballast_cyclic_3d.py and needs about 40 waves of spheres to fill, and
+# about 150 of polyhedra, which a wave places only about 50 of
 RAIN_WAVES = 70
-POLYHEDRA_RAIN_WAVES = 105
+POLYHEDRA_RAIN_WAVES = 250
+# time the grains carried from the compacted layers into the box with the sleeper rest before it is seated, since
+# they lose the history of their contacts on the way and the weight of the plate is lifted off them [s]
+CARRY_REST = 0.05
+# gap between the grains carried from the compacted layers and the sleeper, held above them until it is seated [m]
+CARRY_CLEARANCE = 0.01
+
+# compaction with --compact: the number of layers under the sleeper, which the laboratory compacted 0.1 m at a time
+LAYERS = 4
+# plate over the whole box, like a light plate compactor: the static pressure of its own weight, and the amplitude
+# and the frequency of the pressure of its eccentric, 12 times its weight [Pa], [Hz]. 100 Hz is above the resonance of
+# the plate on a loose layer, about 44 Hz, so that the plate hops a fraction of a millimetre off the layer every
+# cycle; in the trial with spheres a plate vibrating at 50 Hz bounced chaotically, centimetres high
+PLATE_PRESSURE = 5.0e3
+VIBRATION_PRESSURE = 60.0e3
+VIBRATION_FREQUENCY = 100.0
+# cycles of vibration per layer: the trial with spheres still compacted by some 2 mm over the last 25 of 100 cycles
+VIBRATION_CYCLES = 100
+# records of the height of the plate per cycle, to see how high it hops off the layer
+VIBRATION_SAMPLES = 8
+# time the plate rests on the layer after its eccentric stops, so that it lands before the layer is measured [s]
+PLATE_REST = 0.05
+# highest hop of the plate off the layer in the last half of the cycles above which it is taken to have bounced
+# rather than compacted the layer: a quarter of the median grain [m]
+BOUNCE_LIMIT = 0.01
+# fraction of its depth that a layer keeps when the plate compacts it, which also counts the compaction of the layers
+# under it, and gap between the plate and the grains rained under it [m]; both are measured on every layer and used
+# to plan the next, and these guesses plan the first: the trial with spheres kept 0.89 of the first layer, and rained
+# grains fill to about 10 mm under a lid, polyhedra to about 44 mm
+FIRST_LAYER_KEPT = 0.89
+FIRST_LAYER_GAP = {"spheres": 0.01, "polyhedra": 0.045}
+# standard gravity, which sets the mass of the plate [m/s^2]
+STANDARD_GRAVITY = 9.81
+
+# unit weight of the compacted ballast of the laboratory test [kN/m^3]
+LAB_UNIT_WEIGHT = 16.0
+# region whose unit weight is measured under the sleeper, as the fraction of a grid of points inside a grain: away
+# from the floor, from the plane of symmetry and from the end of the sleeper by about a grain, and from the sleeper by
+# two largest radii, where the grains pack less densely against the walls [m]
+DENSITY_MARGIN = 0.04
+DENSITY_SPACING = 0.004
 
 # pressure cells: 9 in plates on the subgrade, under the middle of the sleeper, at the rail seat and at the track
 # centreline, with the fraction of each plate in the model, since the plane of symmetry halves the centre one
@@ -367,6 +436,81 @@ class CycleResults:
     peak_pressure: npt.NDArray[np.float64]
 
 
+@dataclass(frozen=True)
+class Vibration:
+    """Force of the eccentric of the plate compactor, ``F sin(2 pi f t)`` for a number of cycles and zero after them.
+
+    It is a class rather than a closure, like ``ForceControl``, so that it can be pickled.
+
+    Attributes:
+        force: amplitude of the force, positive downwards [N].
+        frequency: frequency [Hz].
+        cycles: number of cycles.
+    """
+
+    force: float
+    frequency: float
+    cycles: int
+
+    def __call__(self, time: float) -> float:
+        """Evaluate the force.
+
+        Args:
+            time: time since the plate was released [s].
+
+        Returns:
+            The force on the plate, positive downwards [N].
+        """
+        if time >= self.cycles / self.frequency:
+            return 0.0
+        return self.force * math.sin(2.0 * math.pi * self.frequency * time)
+
+
+@dataclass(eq=False)
+class CompactedBed:
+    """The compacted layers built so far, which a deposition that is killed resumes after.
+
+    Attributes:
+        particles: grains of the layers.
+        held: height of the plate while every layer was rained under it [m].
+        loose: height of the plate seated on every layer before it vibrated [m].
+        compacted: height of the plate on every layer once it had vibrated and come to rest [m].
+        grains: number of grains once every layer was rained.
+        travel: settlement of the plate since it was seated, at the end of every cycle of its vibration on every
+            layer [m].
+        hop: highest hop of the plate off every layer in every cycle, above the lowest point it reached in that
+            cycle [m].
+        wall_time: wall-clock time spent on every layer [s].
+    """
+
+    particles: List[AnyParticle] = field(default_factory=list)
+    held: List[float] = field(default_factory=list)
+    loose: List[float] = field(default_factory=list)
+    compacted: List[float] = field(default_factory=list)
+    grains: List[int] = field(default_factory=list)
+    travel: List[npt.NDArray[np.float64]] = field(default_factory=list)
+    hop: List[npt.NDArray[np.float64]] = field(default_factory=list)
+    wall_time: List[float] = field(default_factory=list)
+
+
+@dataclass(eq=False)
+class SeatedBed:
+    """A deposition with the sleeper seated on the ballast under it, before the cribs are rained.
+
+    Attributes:
+        sim: simulation.
+        paraview: writer of the ParaView files of the deposition, which observes the simulation, or None if the
+            deposition writes none.
+        layers: compacted layers the ballast under the sleeper was built from, or None if it was rained.
+        wall_time: wall-clock time spent on the deposition so far [s].
+    """
+
+    sim: DEMSimulation
+    paraview: Optional[VTKWriter]
+    layers: Optional[CompactedBed]
+    wall_time: float
+
+
 def sleeper_platen(load: LoadFunction) -> LoadedPlaten:
     """Return the half sleeper in force control, under a given rail seat load and its own weight.
 
@@ -376,16 +520,19 @@ def sleeper_platen(load: LoadFunction) -> LoadedPlaten:
     return LoadedPlaten(load=load, mass=SLEEPER_MASS, self_weight=True, direction=(0.0, -1.0, 0.0))
 
 
-def build_geometry() -> Geometry3D:
+def build_geometry(held: float = BALLAST_DEPTH) -> Geometry3D:
     """Define the box with the half sleeper, whose base, sides and end form one moving body.
 
     The sleeper is a trapezoidal prism from the track centreline to its end, whose top is the top of the box. The
     centreline face and the top face go around it, so both are non-convex.
 
+    Args:
+        held: height of the sleeper base until the sleeper is seated [m].
+
     Returns:
         The domain, with the sleeper under a placeholder load; ``start_run`` gives it the load of the test.
     """
-    width, height, length = BOX_WIDTH, BALLAST_DEPTH + SLEEPER_DEPTH, BOX_HALF_LENGTH
+    width, height, length = BOX_WIDTH, held + SLEEPER_DEPTH, BOX_HALF_LENGTH
     middle = 0.5 * BOX_WIDTH
     top_left, top_right = middle - 0.5 * SLEEPER_TOP_WIDTH, middle + 0.5 * SLEEPER_TOP_WIDTH
     base_left, base_right = middle - 0.5 * SLEEPER_BASE_WIDTH, middle + 0.5 * SLEEPER_BASE_WIDTH
@@ -393,8 +540,8 @@ def build_geometry() -> Geometry3D:
     rim = [(x, height, z) for x, _, z in floor]
     top = [(top_left, height, 0.0), (top_right, height, 0.0), (top_right, height, SLEEPER_HALF_LENGTH),
            (top_left, height, SLEEPER_HALF_LENGTH)]
-    base = [(base_left, BALLAST_DEPTH, 0.0), (base_right, BALLAST_DEPTH, 0.0),
-            (base_right, BALLAST_DEPTH, SLEEPER_HALF_LENGTH), (base_left, BALLAST_DEPTH, SLEEPER_HALF_LENGTH)]
+    base = [(base_left, held, 0.0), (base_right, held, 0.0), (base_right, held, SLEEPER_HALF_LENGTH),
+            (base_left, held, SLEEPER_HALF_LENGTH)]
     # vertices 0-3 are the corners of the floor, 4-7 those of the rim, 8-11 those of the top of the sleeper and 12-15
     # those of its base
     vertices = floor + rim + top + base
@@ -416,8 +563,63 @@ def build_geometry() -> Geometry3D:
     return Geometry3D(vertices, faces, conditions)
 
 
+def layer_geometry(height: float, plate: LoadedPlaten) -> Geometry3D:
+    """Define the box without the sleeper, closed by a plate over all of it, which compacts a layer of the ballast.
+
+    Args:
+        height: height of the plate until it is seated [m].
+        plate: the plate.
+
+    Returns:
+        The domain, whose faces are those of ``build_geometry`` without the sleeper.
+    """
+    floor = [(0.0, 0.0, 0.0), (BOX_WIDTH, 0.0, 0.0), (BOX_WIDTH, 0.0, BOX_HALF_LENGTH), (0.0, 0.0, BOX_HALF_LENGTH)]
+    rim = [(x, height, z) for x, _, z in floor]
+    faces_and_conditions: List[Tuple[Tuple[int, ...], BoundaryCondition]] = [
+        ((0, 1, 2, 3), Wall()),  # floor: the top of the subgrade
+        ((1, 5, 6, 2), Wall()),  # right wooden board
+        ((0, 3, 7, 4), Wall()),  # left wooden board
+        ((3, 2, 6, 7), Wall()),  # end wall of the box
+        ((0, 4, 5, 1), Wall(friction=0.0)),  # track centreline
+        ((4, 7, 6, 5), plate),  # plate
+    ]
+    faces = [face for face, _ in faces_and_conditions]
+    conditions = [condition for _, condition in faces_and_conditions]
+    return Geometry3D(floor + rim, faces, conditions)
+
+
+def grain_simulation(geometry: Geometry3D,
+                     grains: str,
+                     device: str,
+                     particles: Optional[Sequence[AnyParticle]] = None) -> DEMSimulation:
+    """Define a simulation of the ballast in a domain.
+
+    Args:
+        geometry: domain.
+        grains: shape of the grains, one of GRAINS.
+        device: device that measures the overlaps of polyhedra, "cpu" or "gpu".
+        particles: grains already in the domain; None leaves it empty.
+
+    Returns:
+        The simulation.
+
+    Raises:
+        ValueError: if the shape of the grains is unknown.
+    """
+    if grains == "spheres":
+        return DEMSimulation(geometry, MATERIAL, radius_range=RADIUS_RANGE, particles=particles, device=device)
+    if grains == "polyhedra":
+        return DEMSimulation(geometry,
+                             POLYHEDRAL_MATERIAL,
+                             radius_range=RADIUS_RANGE,
+                             particles=particles,
+                             shapes=STONES,
+                             device=device)
+    raise ValueError(f"Unknown grains {grains!r}; expected one of {GRAINS}.")
+
+
 def build_simulation(grains: str = "spheres", device: str = "cpu") -> DEMSimulation:
-    """Define the empty box with the sleeper.
+    """Define the empty box with the sleeper, held where the ballast rained under it fills to 0.4 m.
 
     Args:
         grains: shape of the grains, one of GRAINS.
@@ -429,15 +631,10 @@ def build_simulation(grains: str = "spheres", device: str = "cpu") -> DEMSimulat
     Raises:
         ValueError: if the shape of the grains is unknown.
     """
-    if grains == "spheres":
-        return DEMSimulation(build_geometry(), MATERIAL, radius_range=RADIUS_RANGE, device=device)
-    if grains == "polyhedra":
-        return DEMSimulation(build_geometry(),
-                             POLYHEDRAL_MATERIAL,
-                             radius_range=RADIUS_RANGE,
-                             shapes=STONES,
-                             device=device)
-    raise ValueError(f"Unknown grains {grains!r}; expected one of {GRAINS}.")
+    if grains not in GRAINS:
+        raise ValueError(f"Unknown grains {grains!r}; expected one of {GRAINS}.")
+    held = BALLAST_DEPTH + (POLYHEDRA_LIFT if grains == "polyhedra" else 0.0)
+    return grain_simulation(build_geometry(held), grains, device)
 
 
 def fatigue_dir(output_dir: str, packing: int) -> str:
@@ -445,14 +642,308 @@ def fatigue_dir(output_dir: str, packing: int) -> str:
     return os.path.join(packing_dir(output_dir, packing), "fatigue")
 
 
+def plate_height(sim: DEMSimulation) -> float:
+    """Return the height of the bottom of the first moving body of a simulation, the plate or the sleeper [m]."""
+    return float(sim.platens[0].vertices[..., 1].min())
+
+
+def rain(sim: DEMSimulation, band: Tuple[float, float], area: float, seed: int, waves: int, settle: float,
+         record_every: int) -> None:
+    """Rain grains into a band of heights over an area until nothing more fits, and let them settle.
+
+    Args:
+        sim: simulation.
+        band: lowest and highest height of the centres of the new grains [m].
+        area: horizontal area of the band, which sets the number of grains of every wave [m^2].
+        seed: seed of the positions and the shapes of the new grains.
+        waves: most waves, a safety cap only, since the rain stops by itself once nothing more fits.
+        settle: longest time the grains settle for once nothing more fits [s].
+        record_every: number of time steps between two recorded frames.
+
+    Raises:
+        RuntimeError: if the rain stops at the largest number of grains.
+    """
+    steps_between = round(WAVE_INTERVAL / sim.dt)
+    sim.rain_until_full(
+        RainSettings(batch_size=max(1, round(RAIN_INTENSITY * area)),
+                     steps_between=steps_between,
+                     insertion_band=band,
+                     settle_steps=round(settle / sim.dt),
+                     record_every=record_every,
+                     max_particles=MAX_GRAINS,
+                     max_steps=waves * steps_between,
+                     seed=seed))
+    if sim.n >= MAX_GRAINS:
+        raise RuntimeError(f"The rain into the band from {band[0]:.3f} m to {band[1]:.3f} m stopped at {MAX_GRAINS} "
+                           f"grains.")
+
+
+def solid_fraction(sim: DEMSimulation,
+                   low: Sequence[float],
+                   high: Sequence[float],
+                   spacing: float = DENSITY_SPACING) -> float:
+    """Return the fraction of a box-shaped region that the grains fill, from a regular grid of points in it.
+
+    Args:
+        sim: simulation.
+        low: lowest corner of the region [m].
+        high: highest corner of the region [m].
+        spacing: distance between the points [m].
+
+    Returns:
+        The fraction of the points that lie inside a grain.
+    """
+    axes = [np.arange(lo + 0.5 * spacing, hi, spacing) for lo, hi in zip(low, high)]
+    inside = np.zeros([a.size for a in axes], dtype=bool)
+    table = sim.shapes
+    rotation = rotation_matrices(sim.orientation)
+    for k in range(sim.n):
+        centre, reach = sim.pos[k], float(table.reach[k])
+        blocks = [np.flatnonzero(np.abs(a - c) <= reach) for a, c in zip(axes, centre)]
+        if any(b.size == 0 for b in blocks):
+            continue
+        grid = np.stack(np.meshgrid(*[a[b] for a, b in zip(axes, blocks)], indexing="ij"), axis=-1)
+        # the rotation of a grain turns its body frame into the space frame, so its transpose turns points back
+        local = (grid - centre) @ rotation[k]
+        if table.vertex_count[k]:
+            hit = np.all(local @ table.normals[k].T <= table.offsets[k], axis=-1)
+        else:
+            hit = np.einsum("...i,...i->...", local, local) <= sim.radius[k]**2
+        inside[np.ix_(*blocks)] |= hit
+    return float(inside.mean())
+
+
+def unit_weight_under_sleeper(sim: DEMSimulation) -> float:
+    """Return the unit weight of the ballast under the seated sleeper, from the fraction of it that the grains fill.
+
+    Args:
+        sim: simulation, with the sleeper seated.
+
+    Returns:
+        The unit weight of the ballast, as in the laboratory: the weight of the grains per unit volume [kN/m^3].
+    """
+    middle, half = 0.5 * BOX_WIDTH, 0.5 * SLEEPER_BASE_WIDTH
+    low = (middle - half, DENSITY_MARGIN, DENSITY_MARGIN)
+    high = (middle + half, sleeper_base(sim) - 2.0 * RADIUS_RANGE[1], SLEEPER_HALF_LENGTH - DENSITY_MARGIN)
+    return solid_fraction(sim, low, high) * MATERIAL.density * STANDARD_GRAVITY / 1e3
+
+
+def vibrating_plate(area: float) -> LoadedPlaten:
+    """Return the plate that compacts a layer, whose weight presses on it with PLATE_PRESSURE and which vibrates.
+
+    Args:
+        area: area of the plate [m^2].
+    """
+    vibration = Vibration(VIBRATION_PRESSURE * area, VIBRATION_FREQUENCY, VIBRATION_CYCLES)
+    return LoadedPlaten(load=vibration,
+                        mass=PLATE_PRESSURE * area / STANDARD_GRAVITY,
+                        self_weight=True,
+                        direction=(0.0, -1.0, 0.0))
+
+
+def vibrate(sim: DEMSimulation) -> Tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Release the plate seated on a layer, vibrate it for VIBRATION_CYCLES cycles and let it come to rest.
+
+    Args:
+        sim: simulation of a layer, with the plate seated on it.
+
+    Returns:
+        The settlement of the plate since it was seated, at the end of every cycle, and the highest hop of the plate
+        in every cycle, above the lowest point it reached in that cycle [m].
+    """
+    period = 1.0 / VIBRATION_FREQUENCY
+    platen = sim.platens[0]
+    travel = np.empty(VIBRATION_CYCLES)
+    hop = np.empty(VIBRATION_CYCLES)
+    for cycle in range(VIBRATION_CYCLES):
+        displacement = np.empty(VIBRATION_SAMPLES)
+        for sample in range(VIBRATION_SAMPLES):
+            # every sample is aimed at its own phase of the cycle, so rounding to whole steps never accumulates
+            sim.compress((cycle + (sample + 1) / VIBRATION_SAMPLES) * period - sim.load_time, record_every=10**9)
+            displacement[sample] = platen.displacement
+        travel[cycle] = displacement[-1]
+        hop[cycle] = displacement.max() - displacement.min()
+    sim.compress(PLATE_REST, record_every=10**9)
+    return travel, hop
+
+
+def compact_bed(packing: int, directory: str, grains: str, device: str, save_every_n_steps: int) -> CompactedBed:
+    """Build the ballast under the sleeper in compacted layers, resuming after the last layer that was checkpointed.
+
+    Every layer is rained over the whole box under a plate, which is then seated on it and vibrated. The layers are
+    planned one at a time, each to take an even share of the depth still to build up to SEATED_BASE: the plate is held
+    above the compacted surface of the layer below by the share over the fraction of its depth that a layer keeps
+    when it is compacted, plus the gap that the rain leaves under the plate, both as measured on the layer below.
+    The grains are checkpointed in ``layers.pkl`` after every layer, and every layer writes ParaView files of its own
+    to its ``layer_<k>`` folder.
+
+    Args:
+        packing: index of the packing, which seeds the random positions of the grains.
+        directory: directory of the packing.
+        grains: shape of the grains, one of GRAINS.
+        device: device that measures the overlaps of polyhedra, "cpu" or "gpu".
+        save_every_n_steps: number of time steps between two ParaView exports; zero writes none.
+
+    Returns:
+        The layers.
+
+    Raises:
+        RuntimeError: if the plate hops off a layer higher than BOUNCE_LIMIT in the last half of its cycles.
+    """
+    path = os.path.join(directory, "layers.pkl")
+    bed = CompactedBed()
+    if os.path.exists(path):
+        bed = load_pickle(path, CompactedBed)
+        print(f"packing {packing}: resumed after layer {len(bed.compacted)}, compacted to {bed.compacted[-1]:.3f} m",
+              flush=True)
+    area = BOX_WIDTH * BOX_HALF_LENGTH
+    waves = POLYHEDRA_RAIN_WAVES if grains == "polyhedra" else RAIN_WAVES
+    r_max = RADIUS_RANGE[1]
+    while len(bed.compacted) < LAYERS:
+        started = perf_counter()
+        layer = len(bed.compacted)
+        below = bed.compacted[-1] if layer else 0.0
+        if layer:
+            under = bed.compacted[-2] if layer > 1 else 0.0
+            # the plate also compacts the layers under it, so a wild layer must not throw the next one far off
+            kept = min(max((bed.compacted[-1] - under) / (bed.loose[-1] - under), 0.75), 1.0)
+            gap = bed.held[-1] - bed.loose[-1]
+        else:
+            kept, gap = FIRST_LAYER_KEPT, FIRST_LAYER_GAP[grains]
+        held = below + (SEATED_BASE - below) / (LAYERS - layer) / kept + gap
+        sim = grain_simulation(layer_geometry(held, vibrating_plate(area)), grains, device, bed.particles or None)
+        paraview = paraview_writer(os.path.join(directory, f"layer_{layer + 1}"), save_every_n_steps)
+        if paraview is not None:
+            sim.add_observer(paraview)
+        rain(sim, (held - 2.5 * r_max, held - 1.2 * r_max), area, 2 * packing + 1000 * (layer + 1), waves, SETTLE_TIME,
+             10**9)
+        sim.seat_platens()
+        loose = plate_height(sim)
+        travel, hop = vibrate(sim)
+        compacted = plate_height(sim)
+        late = float(hop[VIBRATION_CYCLES // 2:].max())
+        if late > BOUNCE_LIMIT:
+            raise RuntimeError(f"The plate hopped {late * 1e3:.1f} mm off layer {layer + 1} of packing {packing}, "
+                               f"more than {BOUNCE_LIMIT * 1e3:g} mm, so it bounced on the layer rather than "
+                               f"compacting it; raise VIBRATION_FREQUENCY or lower VIBRATION_PRESSURE.")
+        bed.particles = sim.particles()
+        bed.held.append(held)
+        bed.loose.append(loose)
+        bed.compacted.append(compacted)
+        bed.grains.append(sim.n)
+        bed.travel.append(travel)
+        bed.hop.append(hop)
+        bed.wall_time.append(perf_counter() - started)
+        save_pickle(bed, path)
+        last = travel[-1] - travel[-min(11, travel.size)]
+        print(
+            f"packing {packing}: layer {layer + 1}/{LAYERS}, {sim.n} grains rained under the plate at {held:.3f} m, "
+            f"loose up to {loose:.3f} m, compacted to {compacted:.3f} m (the last 10 cycles {last * 1e3:.2f} mm), "
+            f"highest hop {hop.max() * 1e3:.2f} mm, {bed.wall_time[-1] / 60:.1f} min",
+            flush=True)
+    return bed
+
+
+def seat_sleeper(packing: int, directory: str, save_every_n_steps: int, grains: str, device: str,
+                 compact: bool) -> SeatedBed:
+    """Build the ballast under the sleeper and seat the sleeper on it.
+
+    Args:
+        packing: index of the packing, which seeds the random positions of the grains.
+        directory: directory of the packing.
+        save_every_n_steps: number of time steps between two ParaView exports; zero writes none.
+        grains: shape of the grains, one of GRAINS.
+        device: device that measures the overlaps of polyhedra, "cpu" or "gpu".
+        compact: whether the ballast is built in compacted layers and carried under the sleeper, rather than rained
+            under it.
+
+    Returns:
+        The deposition, with the sleeper seated.
+
+    Raises:
+        RuntimeError: if the sleeper seats more than SEATED_TOLERANCE from SEATED_BASE.
+    """
+    layers = compact_bed(packing, directory, grains, device, save_every_n_steps) if compact else None
+    start = perf_counter()
+    if layers is None:
+        sim = build_simulation(grains, device)
+    else:
+        sim = grain_simulation(build_geometry(layers.compacted[-1] + CARRY_CLEARANCE), grains, device, layers.particles)
+    paraview = paraview_writer(directory, save_every_n_steps)
+    if paraview is not None:
+        sim.add_observer(paraview)
+    held = sleeper_base(sim)
+    waves = POLYHEDRA_RAIN_WAVES if grains == "polyhedra" else RAIN_WAVES
+    if layers is None:
+        # the grains must fit under the sleeper, which is seated on them afterwards
+        rain(sim, (held - 2.5 * RADIUS_RANGE[1], held - 1.2 * RADIUS_RANGE[1]), BOX_WIDTH * BOX_HALF_LENGTH,
+             2 * packing, waves, SETTLE_TIME, round(SETTLE_TIME / sim.dt))
+    else:
+        sim.rest(CARRY_REST, record_every=10**9)
+    sim.seat_platens()
+    seated = sleeper_base(sim)
+    # a short deposition is only seen here, and the test of a sleeper buried by the cribs is worthless
+    if abs(seated - SEATED_BASE) > SEATED_TOLERANCE:
+        if layers is None:
+            cause = (f"the rain filled up to {held - seated:.3f} m under the sleeper held at {held:.3f} m, in at "
+                     f"most {waves} waves")
+        else:
+            cause = (f"the compacted layers ended at {layers.compacted[-1]:.3f} m; remove the layers.pkl of the "
+                     f"packing to build them again")
+        raise RuntimeError(f"The sleeper of packing {packing} seated at {seated:.3f} m, more than {SEATED_TOLERANCE} m "
+                           f"from {SEATED_BASE} m: {cause}.")
+    print(
+        f"packing {packing}: sleeper seated at {seated:.3f} m on {sim.n} grains, "
+        f"{(perf_counter() - start) / 60:.1f} min",
+        flush=True)
+    return SeatedBed(sim, paraview, layers, perf_counter() - start)
+
+
+def save_deposit_summary(sim: DEMSimulation, layers: Optional[CompactedBed], unit_weight: float, wall_time: float,
+                         path: str) -> None:
+    """Save the summary of a deposited packing.
+
+    Args:
+        sim: deposited simulation.
+        layers: compacted layers the ballast under the sleeper was built from, or None if it was rained.
+        unit_weight: unit weight of the ballast under the sleeper [kN/m^3].
+        wall_time: wall-clock time spent on the deposition [s].
+        path: output file [npz]. Scalars describe the packing in SI units, and the unit weight in kN/m^3; with
+            compacted layers, ``layer_held``, ``layer_loose`` and ``layer_compacted`` are the heights of the plate on
+            every layer, ``layer_grains`` the number of grains after it, and ``layer_travel`` and ``layer_hop``
+            (layers, cycles) the settlement of the plate and its highest hop in every cycle of its vibration.
+    """
+    # typed loosely because the numpy stub of savez mistakes keyword arrays for its allow_pickle flag
+    arrays: Dict[str, Any] = {
+        "grains": np.array("polyhedra" if np.any(sim.polytope) else "spheres"),
+        "compacted": np.array(layers is not None),
+        "n_grains": np.array(sim.n),
+        "sleeper_base": np.array(sleeper_base(sim)),
+        "crib_top": np.array(sim.bed_top()),
+        "unit_weight_under_sleeper": np.array(unit_weight),
+        "wall_time": np.array(wall_time),
+    }
+    if layers is not None:
+        arrays.update(layer_held=np.array(layers.held),
+                      layer_loose=np.array(layers.loose),
+                      layer_compacted=np.array(layers.compacted),
+                      layer_grains=np.array(layers.grains),
+                      layer_travel=np.array(layers.travel),
+                      layer_hop=np.array(layers.hop),
+                      layer_wall_time=np.array(layers.wall_time))
+    np.savez(path, **arrays)
+
+
 def deposit(packing: int,
             output_dir: str,
             save_every_n_steps: int = SAVE_EVERY_N_STEPS,
             grains: str = "spheres",
-            device: str = "cpu") -> str:
-    """Deposit the ballast under the sleeper, seat the sleeper on it, fill the cribs and the shoulder, and store it.
+            device: str = "cpu",
+            compact: bool = False) -> str:
+    """Build the ballast under the sleeper, seat the sleeper on it, fill the cribs and the shoulder, and store it.
 
-    A packing that is already stored is left alone, so that a study can be resumed.
+    The deposition is checkpointed in ``seated.pkl`` once the sleeper is seated, and resumes from there when it is run
+    again. A packing that is already stored is checked and left alone, so that a study can be resumed.
 
     Args:
         packing: index of the packing, which seeds the random positions of the grains.
@@ -460,60 +951,67 @@ def deposit(packing: int,
         save_every_n_steps: number of time steps between two ParaView exports of the deposition; zero writes none.
         grains: shape of the grains, one of GRAINS.
         device: device that measures the overlaps of polyhedra, "cpu" or "gpu".
+        compact: whether the ballast under the sleeper is built in compacted layers rather than rained under it.
 
     Returns:
         A summary of the packing.
 
     Raises:
-        RuntimeError: if a pass of the deposition stops at the largest number of grains.
+        RuntimeError: if a stored packing has its sleeper more than SEATED_TOLERANCE from SEATED_BASE, as those stored
+            before the deposition was checked may have.
+        RuntimeError: if a rain stops at the largest number of grains.
+        RuntimeError: if the plate bounces on a compacted layer.
+        RuntimeError: if the sleeper seats more than SEATED_TOLERANCE from SEATED_BASE.
     """
     directory = packing_dir(output_dir, packing)
     path = os.path.join(directory, "deposit.pkl")
     if os.path.exists(path):
+        stored = sleeper_base(load_pickle(path, DEMSimulation))
+        if abs(stored - SEATED_BASE) > SEATED_TOLERANCE:
+            raise RuntimeError(f"Packing {packing} in {directory} has its sleeper seated at {stored:.3f} m, more than "
+                               f"{SEATED_TOLERANCE} m from {SEATED_BASE} m, as stored before the deposition was "
+                               f"checked; remove the folder to deposit it again.")
         return f"packing {packing}: already deposited in {path}"
     os.makedirs(directory, exist_ok=True)
+    seated_path = os.path.join(directory, "seated.pkl")
+    if os.path.exists(seated_path):
+        seated = load_pickle(seated_path, SeatedBed)
+        seated.sim.device = device
+        print(f"packing {packing}: resumed with the sleeper seated at {sleeper_base(seated.sim):.3f} m", flush=True)
+    else:
+        seated = seat_sleeper(packing, directory, save_every_n_steps, grains, device, compact)
+        save_pickle(seated, seated_path)
     start = perf_counter()
-    sim = build_simulation(grains, device)
-    paraview = paraview_writer(directory, save_every_n_steps)
-    if paraview is not None:
-        sim.add_observer(paraview)
-    steps_between = round(WAVE_INTERVAL / sim.dt)
-    settle_steps = round(SETTLE_TIME / sim.dt)
+    sim = seated.sim
+    shift = sleeper_base(sim) - SEATED_BASE
     waves = POLYHEDRA_RAIN_WAVES if grains == "polyhedra" else RAIN_WAVES
-    area = BOX_WIDTH * BOX_HALF_LENGTH
-    # the grains of the first pass must fit under the sleeper, which is seated on them afterwards
-    under = (BALLAST_DEPTH - 2.5 * RADIUS_RANGE[1], BALLAST_DEPTH - 1.2 * RADIUS_RANGE[1])
-    passes = [(under, area, settle_steps, 2 * packing),
-              (CRIB_BAND, area - SLEEPER_BASE_WIDTH * SLEEPER_HALF_LENGTH, 2 * settle_steps, 2 * packing + 1)]
-    for number, (band, band_area, settle, seed) in enumerate(passes):
-        if number == 1:
-            sim.seat_platens()
-        sim.rain_until_full(
-            RainSettings(batch_size=round(RAIN_INTENSITY * band_area),
-                         steps_between=steps_between,
-                         insertion_band=band,
-                         settle_steps=settle,
-                         record_every=settle_steps,
-                         max_particles=MAX_GRAINS,
-                         max_steps=waves * steps_between,
-                         seed=seed))
-        if sim.n >= MAX_GRAINS:
-            raise RuntimeError(f"The deposition of packing {packing} stopped at {MAX_GRAINS} grains.")
-        print(
-            f"packing {packing}: pass {number + 1} done, {sim.n} grains up to {sim.bed_top():.3f} m, "
-            f"{(perf_counter() - start) / 60:.1f} min",
-            flush=True)
+    rain(sim, (CRIB_BAND[0] + shift, CRIB_BAND[1] + shift),
+         BOX_WIDTH * BOX_HALF_LENGTH - SLEEPER_BASE_WIDTH * SLEEPER_HALF_LENGTH, 2 * packing + 1, waves,
+         2.0 * SETTLE_TIME, round(SETTLE_TIME / sim.dt))
+    unit_weight = unit_weight_under_sleeper(sim)
+    print(
+        f"packing {packing}: cribs rained, {sim.n} grains up to {sim.bed_top():.3f} m, "
+        f"{(perf_counter() - start) / 60:.1f} min",
+        flush=True)
 
     render_frame(sim, os.path.join(directory, "deposit.png"), width=7.0)
     render_frame(sim, os.path.join(directory, "deposit_section.png"), width=6.0, section=RAIL_SEAT)
     # the frames of the deposition are not needed by the test, and would make every checkpoint large
     sim.frames.clear()
     # the test writes ParaView files of its own, so the stored packing must not take this writer along
-    if paraview is not None:
-        sim.remove_observer(paraview)
+    if seated.paraview is not None:
+        sim.remove_observer(seated.paraview)
     save_pickle(sim, path)
+    layer_time = sum(seated.layers.wall_time) if seated.layers is not None else 0.0
+    wall_time = layer_time + seated.wall_time + perf_counter() - start
+    save_deposit_summary(sim, seated.layers, unit_weight, wall_time, os.path.join(directory, "deposit.npz"))
+    # the checkpoints of the deposition are not needed once the packing is stored
+    for name in ("seated.pkl", "layers.pkl"):
+        if os.path.exists(os.path.join(directory, name)):
+            os.remove(os.path.join(directory, name))
     return (f"packing {packing}: {sim.n} grains, sleeper base {sleeper_base(sim):.3f} m, crib top "
-            f"{sim.bed_top():.3f} m, deposited in {(perf_counter() - start) / 60:.1f} min")
+            f"{sim.bed_top():.3f} m, unit weight under the sleeper {unit_weight:.1f} kN/m^3 (laboratory about "
+            f"{LAB_UNIT_WEIGHT:g}), deposited in {wall_time / 60:.1f} min")
 
 
 def bedding_levels() -> Tuple[float, ...]:
@@ -797,7 +1295,7 @@ def save_results(run: HangingRun, path: str) -> Optional[CycleResults]:
         "sleeper_base": np.array(run.sleeper_base),
         "crib_top": np.array(run.crib_top),
         "sleeper_mass": np.array(SLEEPER_MASS),
-        "box": np.array([BOX_WIDTH, BALLAST_DEPTH + SLEEPER_DEPTH, BOX_HALF_LENGTH]),
+        "box": np.array([BOX_WIDTH, float(sim.geometry.bounds[1][1]), BOX_HALF_LENGTH]),
         "sleeper": np.array([SLEEPER_BASE_WIDTH, SLEEPER_TOP_WIDTH, SLEEPER_DEPTH, SLEEPER_HALF_LENGTH]),
         "bedding_levels": np.array(bedding_levels()),
         "cycle_start": np.array(run.cycle_start),
@@ -933,7 +1431,8 @@ def run_all(packings: int,
             workers: int,
             save_every_n_steps: int = SAVE_EVERY_N_STEPS,
             grains: str = "spheres",
-            device: str = "cpu") -> None:
+            device: str = "cpu",
+            compact: bool = False) -> None:
     """Deposit every packing and test it, in parallel processes on one machine.
 
     Args:
@@ -945,10 +1444,11 @@ def run_all(packings: int,
         save_every_n_steps: number of time steps between two ParaView exports; zero writes none.
         grains: shape of the grains, one of GRAINS.
         device: device that measures the overlaps of polyhedra, "cpu" or "gpu".
+        compact: whether the ballast under the sleeper is built in compacted layers rather than rained under it.
     """
     with ProcessPoolExecutor(max_workers=workers) as pool:
         for summary in pool.map(deposit, range(packings), [output_dir] * packings, [save_every_n_steps] * packings,
-                                [grains] * packings, [device] * packings):
+                                [grains] * packings, [device] * packings, [compact] * packings):
             print(summary, flush=True)
         runs = [
             pool.submit(run_test, packing, settings, cycles, output_dir, save_every_n_steps, device)
@@ -1102,6 +1602,11 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         choices=GRAINS,
                         default="spheres",
                         help="shape of the grains, which also sets the default output directory (default spheres)")
+    common.add_argument("--compact",
+                        action="store_true",
+                        help="build the ballast under the sleeper in layers compacted by a vibrating plate, as in the "
+                        f"laboratory, rather than rain it; also appends {COMPACTED_SUFFIX} to the default output "
+                        "directory")
     common.add_argument("--output-dir",
                         help=f"directory of the results (default {OUTPUT_DIRS['spheres']}, or "
                         f"{OUTPUT_DIRS['polyhedra']} for polyhedra)")
@@ -1152,7 +1657,7 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     arguments = parser.parse_args(argv)
     if arguments.output_dir is None:
-        arguments.output_dir = OUTPUT_DIRS[arguments.grains]
+        arguments.output_dir = OUTPUT_DIRS[arguments.grains] + (COMPACTED_SUFFIX if arguments.compact else "")
     if arguments.command == "plot":
         return arguments
     if arguments.save_every_n_steps is None:
@@ -1181,7 +1686,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         return
     if arguments.command == "deposit":
         print(deposit(arguments.packing, arguments.output_dir, arguments.save_every_n_steps, arguments.grains,
-                      arguments.device),
+                      arguments.device, arguments.compact),
               flush=True)
         return
     settings = FatigueSettings(arguments.target * 1e3, arguments.frequency)
@@ -1191,7 +1696,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                      arguments.device))
         return
     run_all(arguments.packings, settings, arguments.cycles, arguments.output_dir, arguments.workers,
-            arguments.save_every_n_steps, arguments.grains, arguments.device)
+            arguments.save_every_n_steps, arguments.grains, arguments.device, arguments.compact)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ sphere. The neighbour list works on the spheres that bound the particles.
 import math
 from dataclasses import dataclass, field
 from types import ModuleType
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -32,11 +32,11 @@ from .globals import COPLANAR_TOLERANCE, ESCAPE_CHECK_INTERVAL, GEOMETRY_TOLERAN
 from .neighbours import NeighbourList
 from .overlap import (Overlap, Polyhedra, polygon_distance, polygon_overlap, polygon_region_overlap,
                       polyhedron_distance, polyhedron_overlap, polyhedron_region_overlap)
-from .particle_generation import AnyParticle, bounding_ratio, check_shapes
+from .particle_generation import AnyParticle, Particle, Particle3D, bounding_ratio, check_shapes
 from .polytopes import (PolytopePose, PolytopeTable, apply_inertia, frame_polygons, identity_orientations, place,
                         random_orientations, rotate, rotation_matrices)
 from .regions import OPEN_BODY, FacetRegions, facet_regions
-from .shapes import Shape
+from .shapes import ConvexPolygon, ConvexPolyhedron, Shape
 from .vectors import cross, norm, rotation_shape, scale, scatter_add, spin_cross
 
 
@@ -386,6 +386,8 @@ class DEMSimulation:
             raise ValueError("Particle radii must be positive.")
         self.orientation = self.__initial_orientations(initial)
         self.__table = PolytopeTable.build(d, [p.shape for p in initial], self.radius)
+        # the table holds the shapes scaled and padded, so the shapes themselves are kept to hand back
+        self.__particle_shapes: Optional[Tuple[Optional[Shape], ...]] = tuple(p.shape for p in initial)
         if radius_range is None:
             if not initial:
                 raise ValueError("radius_range is required when no initial particles are given.")
@@ -586,10 +588,15 @@ class DEMSimulation:
         self.__dict__.setdefault("_DEMSimulation__device_table", None)
         self.__dict__.setdefault("_DEMSimulation__device_source", None)
         if "_DEMSimulation__table" in state:
+            # a simulation from before the shapes of its particles were kept knows them only if it has spheres only
+            if "_DEMSimulation__particle_shapes" not in state:
+                spheres_only = not np.any(self.__table.polytope)
+                self.__particle_shapes = (None, ) * self.n if spheres_only else None
             return
         # a simulation of spheres from before shapes existed carries on as one of spheres of today
         d = self.dimension
         self.__table = PolytopeTable.build(d, [None] * self.n, self.radius)
+        self.__particle_shapes = (None, ) * self.n
         self.orientation = identity_orientations(self.n, d)
         self.__rain_shapes = None
         self.__rain_reach = self.radius_range[1]
@@ -643,6 +650,8 @@ class DEMSimulation:
         new_shapes: Sequence[Optional[Shape]] = shapes if shapes is not None else [None] * m
         new_orientations = orientations if orientations is not None else identity_orientations(m, self.dimension)
         self.__table = self.__table.concatenate(PolytopeTable.build(self.dimension, new_shapes, radii))
+        if self.__particle_shapes is not None:
+            self.__particle_shapes = self.__particle_shapes + tuple(new_shapes)
         self.orientation = np.concatenate((self.orientation, new_orientations))
         self.pos = np.vstack((self.pos, positions))
         self.vel = np.vstack((self.vel, velocities))
@@ -663,6 +672,8 @@ class DEMSimulation:
             keep: True for every particle that stays in the simulation.
         """
         self.__table = self.__table.take(keep)
+        if self.__particle_shapes is not None:
+            self.__particle_shapes = tuple(s for s, kept in zip(self.__particle_shapes, keep) if kept)
         self.orientation = self.orientation[keep]
         self.pos = self.pos[keep]
         self.vel = self.vel[keep]
@@ -1503,6 +1514,37 @@ class DEMSimulation:
             return float(self.geometry.bounds[0][1])
         points, radii = self.__seat_points()
         return float(np.max(points[:, 1] + radii))
+
+    def particles(self) -> List[AnyParticle]:
+        """Return the particles as they are now, e.g. to carry a packing into a simulation in another domain.
+
+        Every particle keeps its centre, radius, velocity, shape and orientation. Its angular velocity, which a
+        ``Particle`` or a ``Particle3D`` does not hold, and the history of its contacts are not carried, so a packing
+        carried into a new simulation should be let rest briefly there before it is loaded.
+
+        Returns:
+            A ``Particle`` per particle in 2D, a ``Particle3D`` in 3D, in the order of the state arrays.
+
+        Raises:
+            RuntimeError: if the simulation was pickled before it kept the shapes of its particles and has polygons
+                or polyhedra.
+        """
+        shapes = self.__particle_shapes
+        if shapes is None:
+            raise RuntimeError("This simulation was pickled before simulations kept the shapes of their particles, "
+                               "so its polygons and polyhedra cannot be handed back.")
+        # the simulation checked when the particles were made that their shapes suit its number of dimensions
+        if self.dimension == 2:
+            return [
+                Particle(float(p[0]), float(p[1]), float(r), float(v[0]), float(v[1]),
+                         cast(Optional[ConvexPolygon], shape), float(angle))
+                for p, r, v, shape, angle in zip(self.pos, self.radius, self.vel, shapes, self.orientation)
+            ]
+        return [
+            Particle3D(float(p[0]), float(p[1]), float(p[2]), float(r), float(v[0]), float(v[1]), float(v[2]),
+                       cast(Optional[ConvexPolyhedron], shape), (float(q[0]), float(q[1]), float(q[2]), float(q[3])))
+            for p, r, v, shape, q in zip(self.pos, self.radius, self.vel, shapes, self.orientation)
+        ]
 
     def __record_frame(self, phase: str) -> None:
         """Store a snapshot of the current state.
