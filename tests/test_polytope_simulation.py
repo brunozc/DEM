@@ -311,9 +311,9 @@ class TestBookkeeping:
         sim.rest(0.02)
         state = dict(pickle.loads(pickle.dumps(sim)).__dict__)
         # the state of such a pickle: no shapes, no orientations, and moments of inertia that were scalars in 3D
-        for name in ("_DEMSimulation__table", "_DEMSimulation__rain_shapes", "_DEMSimulation__rain_reach",
-                     "_DEMSimulation__pose", "_DEMSimulation__pose_index", "_DEMSimulation__regions",
-                     "_DEMSimulation__solids", "orientation"):
+        for name in ("_DEMSimulation__table", "_DEMSimulation__particle_shapes", "_DEMSimulation__rain_shapes",
+                     "_DEMSimulation__rain_reach", "_DEMSimulation__pose", "_DEMSimulation__pose_index",
+                     "_DEMSimulation__regions", "_DEMSimulation__solids", "orientation"):
             del state[name]
         state["inertia"] = state["inertia"][:, 0].copy()
         state["inv_inertia"] = state["inv_inertia"][:, 0].copy()
@@ -324,6 +324,7 @@ class TestBookkeeping:
         assert_allclose(old.pos, sim.pos, rtol=0.0, atol=0.0)
         assert_allclose(old.omega, sim.omega, rtol=0.0, atol=0.0)
         assert old.inertia.shape == (2, 3)
+        assert [p.shape for p in old.particles()] == [None, None]
 
     def test_particle_with_shape_of_other_dimension_is_rejected(self) -> None:
         """A 2D particle with a polyhedron must be rejected."""
@@ -350,3 +351,94 @@ class TestBookkeeping:
         particle = Particle3D(0.05, 0.05, 0.05, 0.01, shape=CUBE, orientation=(0.0, 0.0, 0.0, 0.0))
         with pytest.raises(ValueError, match=re.escape("Particle 0 has a zero quaternion as its orientation.")):
             DEMSimulation(Geometry3D.box(0.1, 0.1, 0.1), _material(), particles=[particle])
+
+
+class TestCarryingParticles:
+    """Tests of handing the particles of a simulation back, to carry a packing into another domain."""
+
+    def test_polyhedra_carried_into_another_domain_keep_their_state(self) -> None:
+        """Polyhedra and spheres handed back must start a new simulation as they are, with the same shapes."""
+        stone = ConvexPolyhedron.random(9, seed=3)
+        particles = [
+            Particle3D(0.03, 0.03, 0.05, 0.008, shape=CUBE, orientation=(0.9, 0.1, 0.3, 0.2)),
+            Particle3D(0.05, 0.05, 0.05, 0.008, shape=stone),
+            Particle3D(0.07, 0.03, 0.05, 0.007)
+        ]
+        sim = DEMSimulation(Geometry3D.box(0.1, 0.1, 0.1), _material(), particles=particles)
+        sim.rest(0.02)
+        handed = sim.particles()
+        assert [p.shape for p in handed] == [CUBE, stone, None]
+        assert handed[0].shape is CUBE and handed[1].shape is stone
+        carried = DEMSimulation(Geometry3D.box(0.2, 0.2, 0.2), _material(), particles=handed)
+        for name in ("pos", "vel", "radius", "orientation", "mass", "inertia"):
+            assert_allclose(getattr(carried, name), getattr(sim, name), rtol=0.0, atol=0.0, err_msg=name)
+        assert_allclose(carried.shapes.vertices, sim.shapes.vertices, rtol=0.0, atol=0.0)
+        assert_allclose(carried.shapes.normals, sim.shapes.normals, rtol=0.0, atol=0.0)
+
+    def test_rained_polyhedra_are_handed_back_with_their_rain_shapes(self) -> None:
+        """Every rained particle must be handed back with the very shape it was rained with, or as a sphere."""
+        shapes = [None, ConvexPolyhedron.random(10, seed=1), ConvexPolyhedron.tetrahedron()]
+        sim = DEMSimulation(Geometry3D.box(0.06, 0.1, 0.06), _material(), radius_range=(0.007, 0.009), shapes=shapes)
+        sim.rain_until_full(RainSettings(max_particles=12, batch_size=12, settle_steps=100, max_steps=500))
+        handed = sim.particles()
+        assert len(handed) == sim.n and np.any(sim.polytope)
+        assert all(any(p.shape is shape for shape in shapes) for p in handed)
+        carried = DEMSimulation(Geometry3D.box(0.06, 0.1, 0.06), _material(), particles=handed)
+        assert_allclose(carried.shapes.vertices, sim.shapes.vertices, rtol=0.0, atol=0.0)
+        assert_allclose(carried.orientation, sim.orientation, rtol=0.0, atol=0.0)
+
+    def test_polygons_are_handed_back_with_their_angles(self) -> None:
+        """2D particles must be handed back as ``Particle`` with their shapes and angles."""
+        sim = DEMSimulation(
+            Geometry.rectangle(0.1, 0.1),
+            _material(),
+            particles=[Particle(0.05, 0.03, 0.01, shape=SQUARE, angle=0.3),
+                       Particle(0.02, 0.02, 0.008)])
+        sim.rest(0.01)
+        handed = sim.particles()
+        assert all(isinstance(p, Particle) for p in handed)
+        assert handed[0].shape is SQUARE and handed[1].shape is None
+        assert_allclose([p.orientation[0] for p in handed], sim.orientation, rtol=0.0, atol=0.0)
+        assert_allclose([p.position for p in handed], sim.pos, rtol=0.0, atol=0.0)
+
+    def test_shapes_follow_the_particles_when_one_leaves(self) -> None:
+        """When a particle falls out of the domain the others must be handed back with their own shapes."""
+        pentagon = ConvexPolygon.regular(5)
+        # the left half of the floor is open
+        geometry = Geometry([(0, 0), (0.05, 0), (0.1, 0), (0.1, 0.1), (0, 0.1)],
+                            [Open(), Wall(), Wall(), Open(), Wall()])
+        particles = [
+            Particle(0.025, 0.03, 0.008, shape=SQUARE),
+            Particle(0.065, 0.02, 0.008),
+            Particle(0.085, 0.02, 0.008, shape=pentagon)
+        ]
+        sim = DEMSimulation(geometry, _material(), particles=particles)
+        sim.rest(0.3)
+        assert sim.n == 2 and sim.n_removed == 1
+        handed = sim.particles()
+        assert handed[0].shape is None and handed[1].shape is pentagon
+
+    def test_polyhedra_pickled_before_shapes_were_kept_cannot_be_handed_back(self) -> None:
+        """Polyhedra pickled before their shapes were kept must not be handed back, since they are unknown."""
+        sim = DEMSimulation(Geometry3D.box(0.1, 0.1, 0.1),
+                            _material(),
+                            particles=[Particle3D(0.05, 0.03, 0.05, 0.008, shape=CUBE)])
+        state = dict(pickle.loads(pickle.dumps(sim)).__dict__)
+        del state["_DEMSimulation__particle_shapes"]
+        old = DEMSimulation.__new__(DEMSimulation)
+        old.__setstate__(state)
+        old.rest(0.001)
+        with pytest.raises(RuntimeError,
+                           match=re.escape("This simulation was pickled before simulations kept the shapes of their "
+                                           "particles, so its polygons and polyhedra cannot be handed back.")):
+            old.particles()
+
+    def test_spheres_pickled_before_shapes_were_kept_are_handed_back(self) -> None:
+        """A simulation of spheres pickled before the shapes of particles were kept must still hand them back."""
+        sim = DEMSimulation(Geometry3D.box(0.1, 0.1, 0.1), _material(), particles=[Particle3D(0.05, 0.03, 0.05, 0.008)])
+        state = dict(pickle.loads(pickle.dumps(sim)).__dict__)
+        del state["_DEMSimulation__particle_shapes"]
+        old = DEMSimulation.__new__(DEMSimulation)
+        old.__setstate__(state)
+        old.rest(0.001)
+        assert [p.shape for p in old.particles()] == [None]
